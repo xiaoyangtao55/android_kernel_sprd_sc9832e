@@ -17,6 +17,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
 #include <linux/input.h>
 #include <linux/device.h>
 #include <linux/platform_device.h>
@@ -44,6 +45,9 @@ struct rotary_encoder {
 	unsigned char dir;	/* 0 - clockwise, 1 - CCW */
 
 	char last_stable;
+
+	/* Time of the last accepted edge, in jiffies (software debounce). */
+	unsigned long last_jiffies;
 };
 
 static int rotary_encoder_get_state(const struct rotary_encoder_platform_data *pdata)
