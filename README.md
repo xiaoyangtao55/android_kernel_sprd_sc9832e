@@ -1,6 +1,6 @@
 # android_kernel_sprd_sc9832e
 
-基于 **Linux 4.4.147** 的紫光展锐（Unisoc / Spreadtrum）**SC9832E / SL8541E（sharkle 平台）** Android 内核源码树，面向 **LineageOS 17.1** 及国产 SC9832E 设备（DW99、VP09、GM01 等）维护，并集成了 **KernelSU / ReSukiSU** root 方案。
+基于 **Linux 4.4.147** 的紫光展锐（Unisoc / Spreadtrum）**SC9832E / SL8541E（sharkle 平台）** Android 内核源码树，面向 **LineageOS 17.1** 及国产 SC9832E 设备（DW99、VP09、GM01 等）维护，并集成了 **KernelSU / SukiSU-Nova** root 方案。
 
 > 仓库根目录下的 `README`（无扩展名）是 Linux 内核官方自带文档，与本项目无关；本文件才是本仓库的说明文档。
 
@@ -20,17 +20,13 @@
 | 分支 | 说明 |
 | --- | --- |
 | `lineage-17.1` | 主线分支，集成 **KernelSU v3.3.0** |
-| `lineage-17.1-resukisu` | 当前开发分支，在 `lineage-17.1` 基础上改用 **ReSukiSU v4.2.0-rc1** |
+| `lineage-17.1-resukisu` | 当前开发分支，在 `lineage-17.1` 基础上改用 **SukiSU-Nova（`builtin-new` 分支，手动 hook）** |
 
 ---
 
 ## 2. 主要特性
 
-- **KernelSU / ReSukiSU 集成**：`CONFIG_KSU=y`，内核驱动以符号链接方式接入（`drivers/kernelsu -> ../KernelSU/kernel`，见 `drivers/Makefile` 第 182 行）。VP09 额外启用 manual hook：
-  - `CONFIG_KSU_MANUAL_HOOK`
-  - `CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK`
-  - `CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK`
-  - `CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK`
+- **KernelSU / SukiSU-Nova 集成**：`CONFIG_KSU=y`，内核驱动以符号链接方式接入（`drivers/kernelsu -> ../KernelSU/kernel`，见 `drivers/Makefile` 第 182 行），子模块固定到 SukiSU-Nova 的 `builtin-new` 分支（手动 hook）。内核侧已在 `fs/exec.c`、`fs/stat.c`、`fs/open.c`、`kernel/reboot.c` 埋入 `CONFIG_KSU` 手动 hook；VP09 / DW99 / M53 均启用 `CONFIG_KSU_LSM_SECURITY_HOOKS`。
 - **EROFS 支持**：从 `EROFS_4.9` 内核树 backport 完整的 EROFS 实现（`fs/erofs`，约 7000 行），支持 legacy / inline data 布局、LZ4/LZ4HC 定长输出压缩、xattr（含 SELinux `security.selinux` 标签）与 POSIX ACL，并补上 `EROFS_SUPER_MAGIC` 与 tracepoint。配套将 `lib/lz4` 升级为 Linux 4.11 的 LZ4 实现（提供 `LZ4_compress_default` / `LZ4_decompress_safe` / `LZ4_compress_HC` 新 API），并改造 crypto、zram、squashfs、`decompress_unlz4` 等 5 处调用点。已在 SL8541e（内核 4.4）上验证 EROFS GSI system 分区可挂载并启动到桌面。
 - **无线/外设修复**：
   - `sprdwcn` 在 erofs 上解析 fstab 固件路径失败的问题；
@@ -53,7 +49,7 @@ android_kernel_sprd_sc9832e/
 │   ├── configs/                # defconfig（lineageos_dw99 / lineageos_vp09 / ...）
 │   └── boot/dts/sprd/          # 展锐设备树（dw99.dts、vp09.dts、gm01.dts、sc9832e.dtsi 等）
 ├── drivers/                    # 内核驱动（kernelsu 为指向 KernelSU/kernel 的符号链接）
-├── KernelSU/                   # ReSukiSU 源码（kernel / manager / userspace / scripts）
+├── KernelSU/                   # SukiSU-Nova 源码子模块（builtin-new 分支，仅 kernel / uapi）
 ├── sprd-board-config/          # 展锐板级配置（sharkle、sharkl3、pike2 等）
 ├── sprd-diffconfig/            # 展锐差异配置（用户版 / go 版 / trusty 等）
 ├── tools/dtbtool/              # 独立编译的 DTB 合并工具
@@ -164,9 +160,9 @@ find arch/arm64/boot/dts -name "*dw99*.dtb" -exec cp {} /tmp/dtb_input/ \;
 
 ## 6. Root 管理
 
-- 内核驱动源码位于 `KernelSU/`，通过 `drivers/kernelsu` 符号链接参与编译。
-- 需要在设备上安装配套的 Manager APK（ReSukiSU / KernelSU 管理器）才能授权与管理 root。
-- Manager 源码在 `KernelSU/manager/`；如需重新打包 APK，可使用 `KernelSU/repack_apk.py`（配置示例见 `repack-config.example.json`）。
+- 内核驱动源码位于 `KernelSU/` 子模块（SukiSU-Nova `builtin-new` 分支），通过 `drivers/kernelsu` 符号链接参与编译。
+- 需要在设备上安装配套的 **SukiSU-Nova Manager** APK 才能授权与管理 root（从 SukiSU-Nova 项目发布获取）。
+- 本仓库子模块固定到内核侧分支，不含 manager/userspace 源码；打包管理器请参考 SukiSU-Nova 上游。
 
 ---
 
@@ -183,7 +179,7 @@ find arch/arm64/boot/dts -name "*dw99*.dtb" -exec cp {} /tmp/dtb_input/ \;
 
 - 上游内核：[Linux Kernel 4.4.147 (GPL-2.0)](https://github.com/kanadenadi/android_kernel_sprd_sc9832e)
 - 平台 BSP：Unisoc / Spreadtrum sharkle 平台内核
-- Root 方案：[KernelSU](https://github.com/tiann/KernelSU) / [ReSukiSU](https://github.com/ReSukiSU/ReSukiSU)
+- Root 方案：[KernelSU](https://github.com/tiann/KernelSU) / [SukiSU-Nova](https://github.com/SukiSU-Nova/SukiSU-Nova)
 - 以及所有为本仓库提交修复与适配的贡献者
 
 本仓库遵循 **GNU General Public License v2.0** 发布，详见 `COPYING`。
