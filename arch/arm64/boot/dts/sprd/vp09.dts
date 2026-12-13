@@ -5188,16 +5188,15 @@
 	rotary@0 {
 		compatible = "rotary-encoder";
 		gpios = <0x10 0x4e 0x00 0x10 0x5c 0x00>;
-		linux,axis = <0x00>;
-		rotary-encoder,relative-axis;
 		/*
-		 * Key-emulation mode: report one key press per detent instead of
-		 * REL_X motion, so the knob reaches applications. Clockwise /
-		 * counter-clockwise map to KEY_VOLUMEUP (0x73) / KEY_VOLUMEDOWN
-		 * (0x72); if the direction feels reversed, swap the two values.
+		 * REL_WHEEL (0x08): the axis Android's RotaryEncoderInputMapper
+		 * turns into AXIS_SCROLL / SOURCE_ROTARY_ENCODER, so the crown
+		 * scrolls Wear views natively. Requires an .idc with
+		 * "device.type = rotaryEncoder" to select that mapper. (The old
+		 * value 0x00 was REL_X, which only the pointer mapper sees.)
 		 */
-		rotary-encoder,key-cw = <0x73>;
-		rotary-encoder,key-ccw = <0x72>;
+		linux,axis = <0x08>;
+		rotary-encoder,relative-axis;
 		/*
 		 * One step per period: report a single event when the encoder
 		 * returns to a stable state, instead of one per edge. The
