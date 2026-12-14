@@ -159,11 +159,7 @@ struct sprd_adi {
 	unsigned long	(*trans_addr)(struct sprd_adi *, unsigned long);
 };
 
-/* ADI write type */
-enum ADI_WRITE_MODE {
-	SET_MODE = 0,
-	FAST_SET_MODE,
-};
+/* ADI write type (SET_MODE / FAST_SET_MODE) comes from spi-sprd-adi.h. */
 
 static u32 readback_addr_mak;
 static u32 readback_offset;
