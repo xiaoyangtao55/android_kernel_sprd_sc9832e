@@ -30,6 +30,7 @@
 #include <linux/of_platform.h>
 #include <linux/spi/spi.h>
 #include <linux/spi/spi_bitbang.h>
+#include <linux/spi/spi-sprd-adi.h>
 #include <linux/sprd_hwspinlock.h>
 #include <linux/sizes.h>
 
@@ -99,6 +100,28 @@
 #define HWSPINLOCK_TIMEOUT		(5000)
 
 #define HW_CHN_CNT			50
+
+/*
+ * PMIC watchdog block offsets (relative to the wdt base passed in the ADI
+ * slave window) and bit definitions used only by the atomic restart path.
+ */
+#define ADI_WDG_LOAD_LOW		(0x00)
+#define ADI_WDG_LOAD_HIGH		(0x04)
+#define ADI_WDG_CTRL			(0x08)
+#define ADI_WDG_INT_RAW			(0x10)
+#define ADI_WDG_LOCK			(0x20)
+#define ADI_WDG_INT_EN			(BIT(0))
+#define ADI_WDG_CNT_EN			(BIT(1))
+#define ADI_WDG_NEW_VER			(BIT(2))
+#define ADI_WDG_RST_EN			(BIT(3))
+#define ADI_WDG_LOAD_BUSY		(BIT(4))
+#define ADI_WDG_UNLOCK_KEY		(0xE551)
+#define ADI_WDG_RELOCK_KEY		(0x1AAE)
+
+/* Poll budgets in microseconds (udelay(1) steps). */
+#define ADI_RESTART_POLL_WAIT_US	(200000)
+#define ADI_RESTART_LOCK_WAIT_US	(20000)
+#define ADI_RESTART_RELOCK_WAIT_US	(2000)
 
 /* structure definition */
 typedef enum ARM_WRITE_FIFO_STS {
@@ -444,6 +467,293 @@ int sprd_adi_bufs(struct spi_device *adi_dev, struct spi_transfer *t)
 
 	return ret;
 }
+
+/*
+ * Bounded atomic ADI restart path.
+ *
+ * The regular transfer path uses a jiffies-based hardware-lock timeout and an
+ * unbounded FIFO-full wait, which is unsafe once machine_restart() has
+ * disabled IRQs and stopped the other CPUs. Restart therefore uses only these
+ * bounded helpers, holds the same ADI lock for the whole PMIC sequence, and
+ * shares one poll budget across all nested waits.
+ */
+static int sprd_adi_restart_delay(unsigned int *budget)
+{
+	if (!*budget)
+		return -ETIMEDOUT;
+	--*budget;
+	udelay(1);
+	return 0;
+}
+
+static bool sprd_adi_restart_valid_reg(u32 reg)
+{
+	return !(reg & 3) && reg <= ADI_SLAVE_ADDR_SIZE - sizeof(u32);
+}
+
+static int sprd_adi_restart_validate(struct sprd_adi *sadi,
+				     const struct sprd_adi_restart_config *cfg)
+{
+	resource_size_t last;
+
+	if (!sadi->base || !sadi->slave_vbase || !sadi->slave_pbase)
+		return -ENODEV;
+
+	/* A read command is an unsigned long physical address in this driver. */
+	last = sadi->slave_pbase + ADI_SLAVE_ADDR_SIZE - sizeof(u32);
+	if (last < sadi->slave_pbase || last > 0xffffffffULL ||
+	    (resource_size_t)(unsigned long)last != last)
+		return -EINVAL;
+
+	if (cfg->wdg_base > ADI_SLAVE_ADDR_SIZE - sizeof(u32) - ADI_WDG_LOCK ||
+	    !sprd_adi_restart_valid_reg(cfg->wdg_base) ||
+	    !sprd_adi_restart_valid_reg(cfg->module_en_reg) ||
+	    !sprd_adi_restart_valid_reg(cfg->rtc_clk_en_reg) ||
+	    !sprd_adi_restart_valid_reg(cfg->reset_status_reg) ||
+	    (cfg->write_latches &&
+	     (!sprd_adi_restart_valid_reg(cfg->latch_hi_reg) ||
+	      !sprd_adi_restart_valid_reg(cfg->latch_lo_reg))))
+		return -EINVAL;
+
+	if (!cfg->module_en_mask || !cfg->rtc_clk_en_mask || !cfg->mode_mask ||
+	    ((cfg->module_en_mask | cfg->rtc_clk_en_mask | cfg->mode_mask |
+	      cfg->mode_value) & ~0xffffU) ||
+	    (cfg->write_latches &&
+	     ((cfg->latch_hi_value | cfg->latch_lo_value) & ~0xffffU)))
+		return -EINVAL;
+
+	return 0;
+}
+
+static int sprd_adi_restart_lock(struct sprd_adi *sadi, unsigned long *flags)
+{
+	unsigned int i;
+	int ret;
+
+	if (sadi->hw_lock) {
+		for (i = 0; i < ADI_RESTART_LOCK_WAIT_US; i++) {
+			ret = hwspin_trylock_irqsave(sadi->hw_lock, flags);
+			if (ret != -EBUSY)
+				return ret;
+			udelay(1);
+		}
+		return -ETIMEDOUT;
+	}
+
+	for (i = 0; i < ADI_RESTART_LOCK_WAIT_US; i++) {
+		if (spin_trylock_irqsave(&sadi->spinlock, *flags))
+			return 0;
+		udelay(1);
+	}
+	return -ETIMEDOUT;
+}
+
+static void sprd_adi_restart_unlock(struct sprd_adi *sadi, unsigned long *flags)
+{
+	if (sadi->hw_lock)
+		hwspin_unlock_irqrestore(sadi->hw_lock, flags);
+	else
+		spin_unlock_irqrestore(&sadi->spinlock, *flags);
+}
+
+static int sprd_adi_restart_fifo_wait(struct sprd_adi *sadi, u32 bit,
+				      bool set, unsigned int *budget)
+{
+	u32 val;
+	int ret;
+
+	for (;;) {
+		val = readl_relaxed((void __iomem *)
+				    (sadi->base + REG_ADI_ARM_FIFO_STS));
+		if (!!(val & bit) == set)
+			return 0;
+		ret = sprd_adi_restart_delay(budget);
+		if (ret)
+			return ret;
+	}
+}
+
+static int sprd_adi_restart_read(struct sprd_adi *sadi, u32 reg, u32 *value,
+				 unsigned int *budget)
+{
+	unsigned long paddr = (unsigned long)(sadi->slave_pbase + reg);
+	u32 val, rd_addr;
+	int ret;
+
+	/* Complete every earlier posted write before issuing a read command. */
+	ret = sprd_adi_restart_fifo_wait(sadi, BIT_FIFO_EMPTY, true, budget);
+	if (ret)
+		return ret;
+	writel_relaxed((u32)paddr, (void __iomem *)
+		       (sadi->base + REG_ADI_RD_CMD));
+	for (;;) {
+		val = readl_relaxed((void __iomem *)
+				    (sadi->base + REG_ADI_RD_DATA));
+		if (!(val & BIT_RD_CMD_BUSY))
+			break;
+		ret = sprd_adi_restart_delay(budget);
+		if (ret)
+			return ret;
+	}
+
+	rd_addr = (val >> SHIFT_RD_ADDR) & readback_addr_mak;
+	if (rd_addr != ((paddr & readback_addr_mak) >> readback_offset))
+		return -EIO;
+	*value = val & MASK_RD_VALU;
+	return 0;
+}
+
+static int sprd_adi_restart_write(struct sprd_adi *sadi, u32 reg, u32 value,
+				  unsigned int *budget)
+{
+	int ret;
+
+	ret = sprd_adi_restart_fifo_wait(sadi, BIT_FIFO_EMPTY, true, budget);
+	if (ret)
+		return ret;
+	ret = sprd_adi_restart_fifo_wait(sadi, BIT_FIFO_FULL, false, budget);
+	if (ret)
+		return ret;
+	writel_relaxed(value, (void __iomem *)(sadi->slave_vbase + reg));
+	return sprd_adi_restart_fifo_wait(sadi, BIT_FIFO_EMPTY, true, budget);
+}
+
+static int sprd_adi_restart_update(struct sprd_adi *sadi, u32 reg, u32 mask,
+				   u32 value, unsigned int *budget)
+{
+	u32 old;
+	int ret;
+
+	ret = sprd_adi_restart_read(sadi, reg, &old, budget);
+	if (ret)
+		return ret;
+	return sprd_adi_restart_write(sadi, reg, (old & ~mask) | (value & mask),
+				      budget);
+}
+
+static int sprd_adi_restart_wait_load(struct sprd_adi *sadi, u32 base,
+				      unsigned int *budget)
+{
+	u32 val;
+	int ret;
+
+	for (;;) {
+		ret = sprd_adi_restart_read(sadi, base + ADI_WDG_INT_RAW, &val,
+					    budget);
+		if (ret)
+			return ret;
+		if (!(val & ADI_WDG_LOAD_BUSY))
+			return 0;
+		ret = sprd_adi_restart_delay(budget);
+		if (ret)
+			return ret;
+	}
+}
+
+static int sprd_adi_restart_sequence(struct sprd_adi *sadi,
+				     const struct sprd_adi_restart_config *cfg)
+{
+	unsigned int budget = ADI_RESTART_POLL_WAIT_US;
+	unsigned int relock_budget = ADI_RESTART_RELOCK_WAIT_US;
+	unsigned long flags;
+	bool may_be_unlocked = false;
+	int ret;
+
+	ret = sprd_adi_restart_validate(sadi, cfg);
+	if (ret)
+		return ret;
+	ret = sprd_adi_restart_lock(sadi, &flags);
+	if (ret)
+		return ret;
+
+	/* The bootloader clears the RTC latch bits, then sets them, before mode. */
+	if (cfg->write_latches) {
+		ret = sprd_adi_restart_write(sadi, cfg->latch_hi_reg,
+					     cfg->latch_hi_value, &budget);
+		if (ret)
+			goto out;
+		ret = sprd_adi_restart_write(sadi, cfg->latch_lo_reg,
+					     cfg->latch_lo_value, &budget);
+		if (ret)
+			goto out;
+		udelay(300);
+	}
+
+	ret = sprd_adi_restart_update(sadi, cfg->reset_status_reg,
+				      cfg->mode_mask, cfg->mode_value, &budget);
+	if (ret)
+		goto out;
+	ret = sprd_adi_restart_update(sadi, cfg->module_en_reg,
+				      cfg->module_en_mask, cfg->module_en_mask,
+				      &budget);
+	if (ret)
+		goto out;
+	ret = sprd_adi_restart_update(sadi, cfg->rtc_clk_en_reg,
+				      cfg->rtc_clk_en_mask, cfg->rtc_clk_en_mask,
+				      &budget);
+	if (ret)
+		goto out;
+
+	/* A timed-out posted write may still have reached the PMIC. */
+	may_be_unlocked = true;
+	ret = sprd_adi_restart_write(sadi, cfg->wdg_base + ADI_WDG_LOCK,
+				     ADI_WDG_UNLOCK_KEY, &budget);
+	if (ret)
+		goto out;
+	/* The bootloader's reset mode disables the interrupt; this PMIC uses
+	 * NEW_VER. */
+	ret = sprd_adi_restart_update(sadi, cfg->wdg_base + ADI_WDG_CTRL,
+				      ADI_WDG_INT_EN | ADI_WDG_NEW_VER,
+				      ADI_WDG_NEW_VER, &budget);
+	if (ret)
+		goto out;
+	ret = sprd_adi_restart_wait_load(sadi, cfg->wdg_base, &budget);
+	if (ret)
+		goto out;
+	ret = sprd_adi_restart_write(sadi, cfg->wdg_base + ADI_WDG_LOAD_HIGH,
+				     cfg->count >> 16, &budget);
+	if (ret)
+		goto out;
+	ret = sprd_adi_restart_write(sadi, cfg->wdg_base + ADI_WDG_LOAD_LOW,
+				     cfg->count & 0xffff, &budget);
+	if (ret)
+		goto out;
+	ret = sprd_adi_restart_wait_load(sadi, cfg->wdg_base, &budget);
+	if (ret)
+		goto out;
+	ret = sprd_adi_restart_update(sadi, cfg->wdg_base + ADI_WDG_CTRL,
+				      ADI_WDG_CNT_EN | ADI_WDG_RST_EN,
+				      ADI_WDG_CNT_EN | ADI_WDG_RST_EN, &budget);
+	if (ret)
+		goto out;
+	ret = sprd_adi_restart_write(sadi, cfg->wdg_base + ADI_WDG_LOCK,
+				     ADI_WDG_RELOCK_KEY, &budget);
+	if (!ret)
+		may_be_unlocked = false;
+out:
+	/* Best effort only: a stalled bus can prevent PMIC relocking. */
+	if (may_be_unlocked)
+		sprd_adi_restart_write(sadi, cfg->wdg_base + ADI_WDG_LOCK,
+				       ADI_WDG_RELOCK_KEY, &relock_budget);
+	sprd_adi_restart_unlock(sadi, &flags);
+	return ret;
+}
+
+int sprd_adi_restart_atomic(struct spi_device *adi_dev,
+			    const struct sprd_adi_restart_config *config)
+{
+	struct sprd_adi_restart_config cfg;
+	struct sprd_adi *sadi;
+
+	if (!adi_dev || !adi_dev->master || !config)
+		return -ENODEV;
+	sadi = spi_master_get_devdata(adi_dev->master);
+	if (!sadi)
+		return -ENODEV;
+	cfg = *config;
+	return sprd_adi_restart_sequence(sadi, &cfg);
+}
+EXPORT_SYMBOL_GPL(sprd_adi_restart_atomic);
 
 static int sprd_adi_setup_transfer(struct spi_device *adi_dev,
 				   struct spi_transfer *t)

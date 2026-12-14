@@ -16,6 +16,45 @@
 
 #include <linux/spi/spi.h>
 #include <linux/printk.h>
+#include <linux/kconfig.h>
+
+/*
+ * Bounded, lock-held ADI sequence used when the PMIC restart handler runs
+ * (IRQs are already disabled at that point, so the normal SPI/bitbang path
+ * cannot be used). All register addresses are byte offsets inside the ADI
+ * slave window. mode_mask selects bits changed in reset_status_reg; unmasked
+ * bits (such as the sysdump bit) are preserved. The optional latch writes are
+ * full 16-bit values written hi first, then lo, followed by a short delay,
+ * before the reboot mode is written.
+ */
+struct sprd_adi_restart_config {
+	u32 wdg_base;
+	u32 module_en_reg;
+	u32 rtc_clk_en_reg;
+	u32 reset_status_reg;
+	u32 module_en_mask;
+	u32 rtc_clk_en_mask;
+	u32 mode_value;
+	u32 mode_mask;
+	u32 count;
+	bool write_latches;
+	u32 latch_hi_reg;
+	u32 latch_hi_value;
+	u32 latch_lo_reg;
+	u32 latch_lo_value;
+};
+
+#if IS_REACHABLE(CONFIG_SPI_SPRD_ADI)
+int sprd_adi_restart_atomic(struct spi_device *adi_dev,
+			    const struct sprd_adi_restart_config *config);
+#else
+static inline int
+sprd_adi_restart_atomic(struct spi_device *adi_dev,
+			const struct sprd_adi_restart_config *config)
+{
+	return -ENODEV;
+}
+#endif
 
 #define TRANS_BUF_SIZE			(10)
 

@@ -78,6 +78,7 @@ static unsigned long sprd_wdt_base;
 unsigned int reboot_mode_flag;
 spinlock_t reboot_flag_lock;
 int sysdump_status; /* used by sysdump.c */
+static bool sprd_restart_first;
 
 #define WDG_LOAD_LOW		(sprd_wdt_base + 0x00)
 #define WDG_LOAD_HIGH		(sprd_wdt_base + 0x04)
@@ -177,6 +178,80 @@ static void sprd_turnon_watchdog(unsigned int ms)
 			   (uint16_t) (~WDG_UNLOCK_KEY));
 }
 
+/* The FDL/U-Boot reset load is a raw watchdog count, not milliseconds. */
+#define SPRD_RESTART_WDG_COUNT	0x50
+
+static u32 sprd_restart_mode(const char *cmd)
+{
+	if (!cmd)
+		return HWRST_STATUS_NORMAL;
+	if (!strncmp(cmd, "recovery", 8))
+		return HWRST_STATUS_RECOVERY;
+	if (!strncmp(cmd, "alarm", 5))
+		return HWRST_STATUS_ALARM;
+	if (!strncmp(cmd, "fastsleep", 9))
+		return HWRST_STATUS_SLEEP;
+	if (!strncmp(cmd, "bootloader", 10))
+		return HWRST_STATUS_FASTBOOT;
+	if (!strncmp(cmd, "panic", 5))
+		return HWRST_STATUS_PANIC;
+	if (!strncmp(cmd, "special", 7))
+		return HWRST_STATUS_SPECIAL;
+	if (!strncmp(cmd, "cftreboot", 9))
+		return HWRST_STATUS_CFTREBOOT;
+	if (!strncmp(cmd, "autodloader", 11))
+		return HWRST_STATUS_AUTODLOADER;
+	if (!strncmp(cmd, "iqmode", 6))
+		return HWRST_STATUS_IQMODE;
+	if (!strncmp(cmd, "sprdisk", 7))
+		return HWRST_STATUS_SPRDISK;
+	if (!strncmp(cmd, "tospanic", 8))
+		return HWRST_STATUS_SECURITY;
+	return HWRST_STATUS_NORMAL;
+}
+
+static int sprd_restart_atomic(const char *cmd)
+{
+	struct sprd_adi_restart_config config = {
+		.wdg_base = sprd_wdt_base,
+		.module_en_reg = ANA_AGEN,
+		.rtc_clk_en_reg = ANA_RTC_CLK_EN,
+		.reset_status_reg = ANA_RST_STATUS,
+		.module_en_mask = AGEN_WDG_EN,
+		.rtc_clk_en_mask = AGEN_RTC_WDG_EN,
+		.mode_value = sprd_restart_mode(cmd),
+		/* Bootloader decodes the low byte; preserve the sysdump bit. */
+		.mode_mask = 0xff,
+		.count = SPRD_RESTART_WDG_COUNT,
+	};
+
+	if (cmd && !strncmp(cmd, "dumpenable", 10)) {
+		config.mode_mask = 0x2ff;
+		config.mode_value = HWRST_STATUS_NORMAL | HWRST_STATUS_SYSDUMP;
+	} else if (cmd && !strncmp(cmd, "dumpdisable", 11)) {
+		config.mode_mask = 0x2ff;
+		config.mode_value = HWRST_STATUS_NORMAL;
+	}
+
+	config.write_latches = true;
+	config.latch_lo_reg = 0xf08;
+	config.latch_hi_reg = 0xf0c;
+	if ((config.mode_value & 0xff) == HWRST_STATUS_NORMAL) {
+		/* Select normal boot. */
+		config.latch_lo_value = 0x55;
+		config.latch_hi_value = 0xffaa;
+	} else {
+		/* Clear any old normal-boot latch before selecting another mode. */
+		config.latch_lo_value = 0xa596;
+		config.latch_hi_value = 0x5a69;
+	}
+
+	if (!reboot_device)
+		return -ENODEV;
+
+	return sprd_adi_restart_atomic(reboot_device, &config);
+}
+
 static void arch_reset(char mode, const char *cmd)
 {
 	sprd_adi_raw_write(reboot_device, ANA_RST_STATUS, reboot_mode_flag);
@@ -191,14 +266,25 @@ static void arch_reset(char mode, const char *cmd)
 
 static void sprd_restart_handle(enum reboot_mode reboot_mode, const char *cmd)
 {
+	if (sprd_restart_first) {
+		int ret = sprd_restart_atomic(cmd);
+
+		if (ret)
+			pr_err("sprd: atomic PMIC restart failed (%d), falling back\n",
+			       ret);
+		else {
+			/* 0x50 ticks at 32768 Hz is about 2.5 ms; give the PMIC
+			 * time to reset us before falling back. */
+			mdelay(100);
+			pr_err("sprd: PMIC watchdog did not reset, falling back\n");
+		}
+	}
+
 	arch_reset(reboot_mode, cmd);
 
 	mdelay(1000);
 
 	pr_info("reboot failed!\n");
-
-	while (1)
-		;
 }
 
 static void sprd_restart_prepare(const char *cmd)
@@ -247,9 +333,12 @@ static int sprd_reboot_probe(struct platform_device *pdev)
 	arm_pm_restart_prepare = sprd_restart_prepare;
 	arm_pm_restart = sprd_restart_handle;
 #endif
-	dev_info(&pdev->dev, "PMIC Watchdog probe OK!\n");
 	spin_lock_init(&reboot_flag_lock);
 	reboot_mode_flag = 0;
+	sprd_restart_first = of_device_is_compatible(node, "sprd,sc2721-wdt") &&
+			     of_property_read_bool(node, "sprd,pmic-restart-first");
+	dev_info(&pdev->dev, "PMIC Watchdog probe OK! (restart-first=%d)\n",
+		 sprd_restart_first);
 
 #if defined(CONFIG_SPRD_DEBUG) && defined(CONFIG_SPRD_SYSDUMP)
 	pr_emerg("userdebug enable sysdump in default !!!\n");
